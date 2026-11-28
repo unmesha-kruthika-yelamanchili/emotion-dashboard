@@ -39,3 +39,36 @@ EMOTION_COLORS = {
     "neutral": "#9AA5B1", "calm": "#6CC4C4", "serious": "#5B6770",
     "excited": "#F28C38", "formal": "#B0B7C3",
 }
+
+# =============================================================================
+# VIDEO  (MiRA = VideoMAE ViT-B/16 + frame-marginal attention, fine-tuned on FERV39k)
+# =============================================================================
+RAW_VIDEO_DIR = ROOT / "data" / "raw_video"                    # raw_video/<topic>/<language>/clip.mp4
+VIDEO_PREDICTIONS_CSV = ROOT / "data" / "video_predictions.csv"
+VIDEO_CHUNKS_CSV = ROOT / "data" / "video_chunk_predictions.csv"
+VIDEO_WEIGHTS_PATH = ROOT / "weights" / "mira_ferv39k_vitb_slim.pt"
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+
+# Model input (read from the checkpoint: patch_embed 3x2x16x16, c_buf of length 8)
+INPUT_SIZE = 224
+N_FRAMES = 16             # frames per window fed to the model
+TUBELET_SIZE = 2
+
+# Windowing: 16 frames sampled at 8 fps = 2 s windows, a new window every 0.5 s.
+# ASSUMPTION: the authors' FERV39k loader (my_datasets.py) was not checked; if their
+# clips were sampled at a different rate, change SAMPLE_FPS and compare results.
+SAMPLE_FPS = 8.0
+VIDEO_HOP_SEC = 1.0       # 0.5 = finer change timing but 2x slower; use 1.0 on CPU
+
+FACE_MODEL_PATH = ROOT / "weights" / "face_detection_yunet_2023mar.onnx"   # optional, better than Haar
+FACE_MARGIN = 1.5         # crop box = face size x this (keeps the whole head)
+MIN_FACE_FRAC = 0.5       # a window needs a face in >= this share of its frames
+
+IMAGENET_MEAN = (0.485, 0.456, 0.406)   # run_class_finetuning.py default (imagenet_default_mean_and_std=True)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+
+# Class order of the FERV39k / DFEW checkpoints, from the MiRA repo's emotion_labels.py:
+#   0 Disgust, 1 Sad, 2 Neutral, 3 Surprise, 4 Angry, 5 Happy, 6 Fear
+VIDEO_LABELS_CKPT = ["disgust", "sadness", "neutral", "surprise", "anger", "happiness", "fear"]
+# index list that reorders checkpoint outputs into CORE_LABELS order (= [4, 1, 3, 6, 5, 0, 2])
+VIDEO_TO_CORE = [VIDEO_LABELS_CKPT.index(l) for l in CORE_LABELS]
