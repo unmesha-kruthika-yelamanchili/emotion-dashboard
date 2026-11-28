@@ -7,4 +7,4 @@ pandas
 plotly
 soundfile
 timm==0.9.16
-opencv-python-headless
+opencv-python-headless<5
