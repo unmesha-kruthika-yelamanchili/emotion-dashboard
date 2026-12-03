@@ -1,11 +1,12 @@
 """Speech + video emotion dashboard (Streamlit). UI only - all model logic lives in src/.
 
 Tabs
-  1. Audio dashboard   - reads data/predictions.csv + data/chunk_predictions.csv
-  2. Video dashboard   - reads data/video_predictions.csv + data/video_chunk_predictions.csv
-  3. Audio + Video     - clips that exist in both, with an optional weighted fusion
-  4. Try an audio clip - live prediction (IndicWav2Vec)
-  5. Try a video clip  - live prediction (MiRA; slow on CPU, use a GPU machine if you can)
+  1. Audio dashboard - the ~100 audio clips in data/raw_audio/general/<language>/, scored once with the
+                       fine-tuned IndicWav2Vec weights (python -m scripts.batch_infer). The dashboard only
+                       READS data/predictions.csv + data/chunk_predictions.csv, so the results are never
+                       changed by anything done in the app.
+  2. Try it          - upload a VIDEO (its audio is extracted with ffmpeg; audio + video are analysed
+                       together, side by side) or an AUDIO file (audio analysis only)
 
 Run:  streamlit run app.py
 """
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -23,8 +25,7 @@ import streamlit as st
 
 from src.change_detection import detect_changes
 from src.config import (AUDIO_EXTENSIONS, CHUNKS_CSV, CORE_LABELS, EMOTION_COLORS, LABELS,
-                        PREDICTIONS_CSV, RAW_AUDIO_DIR, RAW_VIDEO_DIR, TRAINED_LANGUAGES,
-                        VIDEO_CHUNKS_CSV, VIDEO_EXTENSIONS, VIDEO_PREDICTIONS_CSV,
+                        PREDICTIONS_CSV, RAW_AUDIO_DIR, TRAINED_LANGUAGES, VIDEO_EXTENSIONS,
                         VIDEO_WEIGHTS_PATH, WEIGHTS_PATH)
 
 st.set_page_config(page_title="Emotion Dashboard", page_icon="🎙️", layout="wide")
@@ -103,11 +104,6 @@ def show_changes(starts, P: pd.DataFrame, valid):
         st.markdown(f"- at **{t:.0f}s**: {a} → **{b}**")
 
 
-def stem(p: str) -> str:
-    """Path without extension, so data/raw_audio/x/clip.wav matches data/raw_video/x/clip.mp4."""
-    return str(Path(p).with_suffix("")).replace("\\", "/").lower()
-
-
 # ----------------------------------------------------------------------------
 # live prediction (models are only imported/loaded when their tab is used)
 # ----------------------------------------------------------------------------
@@ -128,39 +124,22 @@ def get_video_predictor():
     return VideoEmotionPredictor(VIDEO_WEIGHTS_PATH)
 
 
-@st.cache_data(show_spinner="Analysing video (this can take a while on CPU)...")
-def analyse_video_upload(file_bytes: bytes, suffix: str):
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
-        f.write(file_bytes)
-        tmp = f.name
-    try:
-        return get_video_predictor().predict_file(tmp)
-    finally:
-        os.unlink(tmp)
-
-
 # ----------------------------------------------------------------------------
 # sidebar
 # ----------------------------------------------------------------------------
-audio_raw = add_language_fields(read_if_exists(PREDICTIONS_CSV))
+audio_raw = add_language_fields(read_if_exists(PREDICTIONS_CSV), star_untrained=False)
 audio_chunks = read_if_exists(CHUNKS_CSV)
-video_raw = add_language_fields(read_if_exists(VIDEO_PREDICTIONS_CSV), star_untrained=False)
-video_chunks = read_if_exists(VIDEO_CHUNKS_CSV)
 
 
 def sidebar_filters(df, key: str, title: str, star_help: bool = False):
-    """Topic / language / confidence filters for one modality. Returns None if there is no data."""
+    """Language / confidence filters for one modality. Returns None if there is no data."""
     st.subheader(title)
     if df is None or df.empty:
         st.caption("No predictions yet.")
         return None
-    topics = sorted(df["topic"].unique())
     langs = sorted(df["language_label"].unique())
     return dict(
-        topics=st.multiselect("Topic", topics, default=topics, key=f"{key}_topics"),
-        langs=st.multiselect("Language", langs, default=langs, key=f"{key}_langs",
-                             help="* = language that was NOT in the fine-tuning data (zero-shot)."
-                             if star_help else None),
+        langs=st.multiselect("Language", langs, default=langs, key=f"{key}_langs"),
         min_conf=st.slider("Minimum confidence", 0.0, 1.0, 0.0, 0.05, key=f"{key}_conf"),
     )
 
@@ -172,7 +151,6 @@ with st.sidebar:
                                "examples of in training and predicts unreliably. The video model only has "
                                "the 7 core emotions.")
     audio_filt = sidebar_filters(audio_raw, "audio", "Audio", star_help=True)
-    video_filt = sidebar_filters(video_raw, "video", "Video")
 
     with st.expander("About these predictions"):
         st.markdown(
@@ -181,10 +159,7 @@ with st.sidebar:
             "4-second windows and averaged; silent windows are ignored.\n\n"
             "**Video** - MiRA (VideoMAE ViT-B) fine-tuned on FERV39k. It reads the **face**: the largest "
             "face is cropped, and 2-second windows of 16 frames are scored every second. Windows without "
-            "a clear face are ignored.\n\n"
-            "Real-world clips (debates, interviews, call-ins) differ from training data, so treat results "
-            "as **indicative, not ground truth**. Low confidence usually means the clip is unlike the "
-            "training data."
+            "a clear face are ignored."
         )
 
 
@@ -198,8 +173,7 @@ def render_dashboard(kind, preds_raw, chunks_raw, filt, labels, empty_msg, media
         return
 
     scored, P = rescore(preds_raw, labels)
-    keep = (scored["topic"].isin(filt["topics"]) & scored["language_label"].isin(filt["langs"])
-            & (scored["conf"] >= filt["min_conf"]))
+    keep = (scored["language_label"].isin(filt["langs"]) & (scored["conf"] >= filt["min_conf"]))
     view, P = scored[keep], P[keep]
 
     if view.empty:
@@ -218,11 +192,7 @@ def render_dashboard(kind, preds_raw, chunks_raw, filt, labels, empty_msg, media
         cols[4].metric("Avg face coverage", f"{view['face_share'].mean():.0%}",
                        help="Share of time windows in which a face was found.")
 
-    group = st.radio("Compare by", ["topic", "language_label"], horizontal=True, key=f"{kind}_group",
-                     format_func=lambda g: "Topic" if g == "topic" else "Language")
-    gname = "topic" if group == "topic" else "language"
-    if kind == "audio" and group != "topic" and view["language_label"].str.endswith("*").any():
-        st.caption("* language not in the fine-tuning data - treat these results as lower reliability.")
+    group, gname = "language_label", "language"
 
     # ---- row 1: distribution + by group
     left, right = st.columns(2)
@@ -258,7 +228,7 @@ def render_dashboard(kind, preds_raw, chunks_raw, filt, labels, empty_msg, media
 
     # ---- clip explorer
     st.subheader("Clip explorer")
-    cols_show = ["topic", "language_label", "filename", "emotion", "conf", "duration_sec"]
+    cols_show = ["language_label", "filename", "emotion", "conf", "duration_sec"]
     if kind == "video":
         cols_show.append("face_share")
     table = view[cols_show].sort_values("conf", ascending=False)
@@ -277,17 +247,14 @@ def render_dashboard(kind, preds_raw, chunks_raw, filt, labels, empty_msg, media
                        help="Same data can be loaded into Power BI / Tableau / Excel.")
 
     pick = st.selectbox("Inspect a clip", view["path"].tolist(), key=f"{kind}_pick",
-                        format_func=lambda p: f"{view.loc[view['path'] == p, 'topic'].iat[0]} / {p.split('/')[-1]}")
+                        format_func=lambda p: f"{view.loc[view['path'] == p, 'language_label'].iat[0]} / {p.split('/')[-1]}")
     row = view[view["path"] == pick].iloc[0]
     a, b = st.columns([1, 2])
     with a:
         st.metric("Predicted emotion", row["emotion"].title(), f"{row['conf']:.0%} confidence", delta_color="off")
         media_file = media_dir / pick
-        video_source = RAW_VIDEO_DIR / pick          # audio predictions made from a video's soundtrack
         if media_file.exists():
             (st.audio if media_kind == "audio" else st.video)(str(media_file))
-        elif media_kind == "audio" and video_source.exists():
-            st.video(str(video_source))
         else:
             st.caption(f"{media_kind.title()} file not found locally - only the predictions are available.")
     with b:
@@ -314,34 +281,21 @@ st.title("🎙️🎥 Emotion Dashboard")
 st.caption("Emotion predictions from speech (fine-tuned IndicWav2Vec) and facial video (MiRA) "
            "on open-source education and election content.")
 
-tab_audio, tab_video, tab_both, tab_live_a, tab_live_v = st.tabs(
-    ["Audio dashboard", "Video dashboard", "Audio + Video", "Try an audio clip", "Try a video clip"])
+tab_audio, tab_try = st.tabs(["Audio dashboard", "Try it: video or audio"])
 
 # ============================ AUDIO DASHBOARD ================================
 with tab_audio:
     render_dashboard(
         "audio", audio_raw, audio_chunks, audio_filt, CORE_LABELS if core_only else LABELS,
-        "No audio predictions yet. To analyse the soundtrack of your videos, put them in "
-        "`data/raw_video/<topic>/<language>/` and run:\n\n"
-        "```\npython -m scripts.batch_infer_audio_from_video\n```\nand refresh this page. "
-        "(For separate audio files use `python -m scripts.batch_infer` instead.)",
+        "No audio predictions found. Run `python -m scripts.batch_infer` once (it scores "
+        "`data/raw_audio/general/<language>/`) and make sure `data/predictions.csv` and "
+        "`data/chunk_predictions.csv` are present, then refresh this page.",
         RAW_AUDIO_DIR, "audio", "silent", "silent")
 
-# ============================ VIDEO DASHBOARD ================================
-with tab_video:
-    render_dashboard(
-        "video", video_raw, video_chunks, video_filt, CORE_LABELS,
-        "No video predictions yet. Put clips in `data/raw_video/<topic>/<language>/`, then run (ideally on a "
-        "GPU machine such as Colab):\n\n```\npython -m scripts.batch_infer_video\n```\n"
-        "Copy `data/video_predictions.csv` and `data/video_chunk_predictions.csv` next to this app and "
-        "refresh the page.",
-        RAW_VIDEO_DIR, "video", "no_face", "no face")
-
-# ============================ AUDIO + VIDEO ==================================
+# ============================ TRY IT (video or audio) =========================
 def extract_audio(video_path: str):
     """Pull the audio track out of a video as 16 kHz mono wav. Returns a path, or None if there is no audio.
     Without ffmpeg installed, falls back to letting librosa read the video file directly."""
-    import shutil
     import subprocess
     ff = shutil.which("ffmpeg")
     if ff is None:
@@ -413,265 +367,136 @@ def analyse_both(file_bytes: bytes, suffix: str):
     return out
 
 
-def render_live_both():
-    st.subheader("Analyse a video together with its audio")
-    st.write("Upload one video. Its soundtrack goes to the audio model and its frames go to the video model, "
-             "at the same time, and both sets of results are shown here.")
-    up = st.file_uploader("Video file (with sound)", type=sorted(e.lstrip(".") for e in VIDEO_EXTENSIONS),
-                          key="both_up")
+def show_audio_result(res, key):
+    """Metrics, probability chart, timeline and change points for one audio ClipResult."""
+    labs = CORE_LABELS if core_only else LABELS
+    ap = res.probs[: len(labs)]
+    ap = ap / ap.sum()
+    best = int(ap.argmax())
+    speech = float((~np.asarray(res.silent, bool)).mean())
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Emotion", labs[best].title())
+    m2.metric("Confidence", f"{ap[best]:.0%}")
+    m3.metric("Speech share", f"{speech:.0%}", help="Share of 4-second windows that were not silent.")
+    if ap[best] < LOW_CONF:
+        st.warning("Low audio confidence - this clip may be quite different from the training data.")
+    fig = px.bar(pd.DataFrame({"emotion": labs, "probability": ap}), x="probability", y="emotion",
+                 color="emotion", orientation="h", color_discrete_map=color_map(),
+                 title="Audio: probability per emotion")
+    fig.update_layout(yaxis=dict(categoryorder="total ascending"), showlegend=False)
+    fig.update_xaxes(range=[0, 1])
+    st.plotly_chart(tidy(fig), width="stretch", key=f"{key}_bar")
+    if len(res.starts) > 1:
+        cp = pd.DataFrame(res.chunk_probs[:, : len(labs)], columns=labs)
+        cp = cp / cp.sum(1).to_numpy()[:, None]
+        st.plotly_chart(timeline_fig(res.starts, res.ends, cp, res.silent), width="stretch",
+                        key=f"{key}_timeline")
+        show_changes(res.starts, cp, ~np.asarray(res.silent, bool))
+
+
+def show_video_result(res, key):
+    """Metrics, probability chart, timeline and change points for one VideoClipResult."""
+    vp = np.asarray(res.probs, dtype=float)
+    vp = vp / vp.sum()
+    best = int(vp.argmax())
+    face_share = float((~np.asarray(res.no_face, bool)).mean())
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Emotion", CORE_LABELS[best].title())
+    m2.metric("Confidence", f"{vp[best]:.0%}")
+    m3.metric("Face coverage", f"{face_share:.0%}", help="Share of windows in which a face was found.")
+    if face_share < 0.5:
+        st.warning("A face was found in less than half of the windows - the video result may be unreliable.")
+    elif vp[best] < LOW_CONF:
+        st.warning("Low video confidence - this clip may be quite different from the training data.")
+    fig = px.bar(pd.DataFrame({"emotion": CORE_LABELS, "probability": vp}), x="probability", y="emotion",
+                 color="emotion", orientation="h", color_discrete_map=color_map(),
+                 title="Video: probability per emotion")
+    fig.update_layout(yaxis=dict(categoryorder="total ascending"), showlegend=False)
+    fig.update_xaxes(range=[0, 1])
+    st.plotly_chart(tidy(fig), width="stretch", key=f"{key}_bar")
+    if len(res.starts) > 1:
+        cp = pd.DataFrame(res.chunk_probs, columns=CORE_LABELS)
+        cp = cp / cp.sum(1).to_numpy()[:, None]
+        st.plotly_chart(timeline_fig(res.starts, res.ends, cp, res.no_face, "no face"), width="stretch",
+                        key=f"{key}_timeline")
+        show_changes(res.starts, cp, ~np.asarray(res.no_face, bool))
+
+
+def show_fusion(a, v):
+    st.markdown("#### Combined view")
+    aP = a.probs[: len(CORE_LABELS)]
+    aP = aP / aP.sum()                                   # audio restricted to the 7 emotions both models share
+    vP = np.asarray(v.probs, dtype=float)
+    vP = vP / vP.sum()
+    w = st.slider("Weight on audio when fusing", 0.0, 1.0, 0.5, 0.05, key="try_fusion_w",
+                  help="0 = video only, 1 = audio only.")
+    fused = w * aP + (1 - w) * vP
+    ia, iv, ifu = int(aP.argmax()), int(vP.argmax()), int(fused.argmax())
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Audio says", CORE_LABELS[ia].title(), f"{aP[ia]:.0%}", delta_color="off")
+    c2.metric("Video says", CORE_LABELS[iv].title(), f"{vP[iv]:.0%}", delta_color="off")
+    c3.metric("Fused", CORE_LABELS[ifu].title(), f"{fused[ifu]:.0%}", delta_color="off")
+    c4.metric("Agreement", "Agree" if ia == iv else "Disagree")
+    cmp = pd.DataFrame({
+        "emotion": CORE_LABELS * 3,
+        "probability": list(aP) + list(vP) + list(fused),
+        "source": ["Audio"] * 7 + ["Video"] * 7 + ["Fused"] * 7,
+    })
+    fig = px.bar(cmp, x="emotion", y="probability", color="source", barmode="group",
+                 title="Audio vs video vs fused probability")
+    fig.update_yaxes(range=[0, 1])
+    st.plotly_chart(tidy(fig), width="stretch", key="try_compare")
+    st.caption("Fusion is a simple weighted average of the two models' probabilities over the 7 shared "
+               "emotions. When audio and video disagree, that is often real: tone of voice and facial "
+               "expression do not always match.")
+
+
+def render_try_it():
+    st.write("Upload a **video** and its soundtrack and its faces are analysed together, or upload an "
+             "**audio file** to analyse the speech alone.")
+    exts = sorted(e.lstrip(".") for e in (AUDIO_EXTENSIONS | VIDEO_EXTENSIONS))
+    up = st.file_uploader("Video or audio file", type=exts, key="try_up")
     if up is None:
         return
-    vbytes = up.getvalue()
-    st.video(vbytes)
-    res = analyse_both(vbytes, Path(up.name).suffix or ".mp4")
-    a, v = res["audio"], res["video"]
+    data = up.getvalue()
+    suffix = Path(up.name).suffix.lower()
 
-    col_a, col_v = st.columns(2)
+    # ------------------------------------------------ video: audio + video together
+    if suffix in VIDEO_EXTENSIONS:
+        st.video(data)
+        res = analyse_both(data, suffix or ".mp4")
+        a, v = res["audio"], res["video"]
+        col_a, col_v = st.columns(2)
+        with col_a:
+            st.markdown("#### 🎙️ Audio (from the soundtrack)")
+            if a is None:
+                st.info(f"No audio analysis for this video: {res['audio_err']}")
+            else:
+                show_audio_result(a, "try_a")
+        with col_v:
+            st.markdown("#### 🎥 Video (from the face)")
+            if v is None:
+                st.info(f"No video analysis for this video: {res['video_err']}")
+            else:
+                show_video_result(v, "try_v")
+        if a is not None and v is not None:
+            show_fusion(a, v)
+        return
 
-    # ---- audio side
-    with col_a:
-        st.markdown("#### 🎙️ Audio (from the soundtrack)")
-        if a is None:
-            st.error(f"Audio analysis not available: {res['audio_err']}")
-        else:
-            labs = CORE_LABELS if core_only else LABELS
-            ap = a.probs[: len(labs)]
-            ap = ap / ap.sum()
-            best = int(ap.argmax())
-            speech = float((~np.asarray(a.silent, bool)).mean())
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Emotion", labs[best].title())
-            m2.metric("Confidence", f"{ap[best]:.0%}")
-            m3.metric("Speech share", f"{speech:.0%}", help="Share of 4-second windows that were not silent.")
-            if ap[best] < LOW_CONF:
-                st.warning("Low audio confidence.")
-            fig = px.bar(pd.DataFrame({"emotion": labs, "probability": ap}), x="probability", y="emotion",
-                         color="emotion", orientation="h", color_discrete_map=color_map(),
-                         title="Audio: probability per emotion")
-            fig.update_layout(yaxis=dict(categoryorder="total ascending"), showlegend=False)
-            fig.update_xaxes(range=[0, 1])
-            st.plotly_chart(tidy(fig), width="stretch", key="both_audio_bar")
-            if len(a.starts) > 1:
-                cp = pd.DataFrame(a.chunk_probs[:, : len(labs)], columns=labs)
-                cp = cp / cp.sum(1).to_numpy()[:, None]
-                st.plotly_chart(timeline_fig(a.starts, a.ends, cp, a.silent), width="stretch",
-                                key="both_audio_timeline")
-                show_changes(a.starts, cp, ~np.asarray(a.silent, bool))
-
-    # ---- video side
-    with col_v:
-        st.markdown("#### 🎥 Video (from the face)")
-        if v is None:
-            st.error(f"Video analysis not available: {res['video_err']}")
-        else:
-            vp = np.asarray(v.probs, dtype=float)
-            vp = vp / vp.sum()
-            best = int(vp.argmax())
-            face_share = float((~np.asarray(v.no_face, bool)).mean())
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Emotion", CORE_LABELS[best].title())
-            m2.metric("Confidence", f"{vp[best]:.0%}")
-            m3.metric("Face coverage", f"{face_share:.0%}", help="Share of windows in which a face was found.")
-            if face_share < 0.5:
-                st.warning("A face was found in less than half of the windows - the video result may be unreliable.")
-            elif vp[best] < LOW_CONF:
-                st.warning("Low video confidence.")
-            fig = px.bar(pd.DataFrame({"emotion": CORE_LABELS, "probability": vp}), x="probability", y="emotion",
-                         color="emotion", orientation="h", color_discrete_map=color_map(),
-                         title="Video: probability per emotion")
-            fig.update_layout(yaxis=dict(categoryorder="total ascending"), showlegend=False)
-            fig.update_xaxes(range=[0, 1])
-            st.plotly_chart(tidy(fig), width="stretch", key="both_video_bar")
-            if len(v.starts) > 1:
-                cp = pd.DataFrame(v.chunk_probs, columns=CORE_LABELS)
-                cp = cp / cp.sum(1).to_numpy()[:, None]
-                st.plotly_chart(timeline_fig(v.starts, v.ends, cp, v.no_face, "no face"), width="stretch",
-                                key="both_video_timeline")
-                show_changes(v.starts, cp, ~np.asarray(v.no_face, bool))
-
-    # ---- combined
-    if a is not None and v is not None:
-        st.markdown("#### Combined view")
-        aP = a.probs[: len(CORE_LABELS)]
-        aP = aP / aP.sum()                                  # audio restricted to the 7 emotions both models share
-        vP = np.asarray(v.probs, dtype=float)
-        vP = vP / vP.sum()
-        w = st.slider("Weight on audio when fusing", 0.0, 1.0, 0.5, 0.05, key="live_fusion_w",
-                      help="0 = video only, 1 = audio only.")
-        fused = w * aP + (1 - w) * vP
-        ia, iv, ifu = int(aP.argmax()), int(vP.argmax()), int(fused.argmax())
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Audio says", CORE_LABELS[ia].title(), f"{aP[ia]:.0%}", delta_color="off")
-        c2.metric("Video says", CORE_LABELS[iv].title(), f"{vP[iv]:.0%}", delta_color="off")
-        c3.metric("Fused", CORE_LABELS[ifu].title(), f"{fused[ifu]:.0%}", delta_color="off")
-        c4.metric("Agreement", "Agree" if ia == iv else "Disagree")
-        cmp = pd.DataFrame({
-            "emotion": CORE_LABELS * 3,
-            "probability": list(aP) + list(vP) + list(fused),
-            "source": ["Audio"] * 7 + ["Video"] * 7 + ["Fused"] * 7,
-        })
-        fig = px.bar(cmp, x="emotion", y="probability", color="source", barmode="group",
-                     title="Audio vs video vs fused probability")
-        fig.update_yaxes(range=[0, 1])
-        st.plotly_chart(tidy(fig), width="stretch", key="both_compare")
-        st.caption("Fusion is a simple weighted average of the two models' probabilities over the 7 shared "
-                   "emotions. When audio and video disagree, that is often real: tone of voice and facial "
-                   "expression do not always match.")
-
-
-with tab_both:
-    render_live_both()
-    st.divider()
-    st.subheader("Batch results: audio vs video")
-    if audio_raw is None or video_raw is None or audio_raw.empty or video_raw.empty:
-        st.caption("This section fills in once both `data/predictions.csv` and `data/video_predictions.csv` exist. "
-                   "Clips are matched by their path without the file extension, e.g. "
-                   "`education/hindi/clip1.wav` and `education/hindi/clip1.mp4`.")
-    else:
-        a_s, a_P = rescore(audio_raw, CORE_LABELS)          # fusion works on the 7 shared emotions
-        v_s, v_P = rescore(video_raw, CORE_LABELS)
-        a_s["key"], v_s["key"] = a_s["path"].map(stem), v_s["path"].map(stem)
-        keys = sorted(set(a_s["key"]) & set(v_s["key"]))
-
-        if not keys:
-            st.warning("No clip appears in both the audio and the video results. Use the same "
-                       "`topic/language/filename` (any extension) in `raw_audio` and `raw_video`.")
-        else:
-            w_audio = st.slider("Weight on audio when fusing", 0.0, 1.0, 0.5, 0.05, key="fusion_w",
-                                help="0 = video only, 1 = audio only. Fused probability = w × audio + (1 − w) × video.")
-            a_idx = a_s.reset_index(drop=True).set_index("key")
-            a_idx = a_idx[~a_idx.index.duplicated()]
-            aP = a_P.reset_index(drop=True).set_axis(a_s["key"].to_numpy()).loc[keys]
-            vP = v_P.reset_index(drop=True).set_axis(v_s["key"].to_numpy()).loc[keys]
-            aP, vP = aP[~aP.index.duplicated()], vP[~vP.index.duplicated()]
-            fused = w_audio * aP + (1 - w_audio) * vP
-
-            comp = pd.DataFrame({
-                "clip": aP.index,
-                "topic": a_idx.loc[aP.index, "topic"].to_numpy(),
-                "audio": aP.idxmax(1).to_numpy(),
-                "audio_conf": aP.max(1).to_numpy(),
-                "video": vP.idxmax(1).to_numpy(),
-                "video_conf": vP.max(1).to_numpy(),
-                "fused": fused.idxmax(1).to_numpy(),
-                "fused_conf": fused.max(1).to_numpy(),
-            })
-            comp["agree"] = comp["audio"] == comp["video"]
-
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Clips with both", f"{len(comp):,}")
-            m2.metric("Audio and video agree", f"{comp['agree'].mean():.0%}")
-            m3.metric("Most common fused emotion", comp["fused"].value_counts().idxmax().title())
-
-            left, right = st.columns(2)
-            with left:
-                conf = pd.crosstab(comp["audio"], comp["video"]).reindex(
-                    index=CORE_LABELS, columns=CORE_LABELS, fill_value=0)
-                fig = px.imshow(conf, text_auto=True, aspect="auto", color_continuous_scale="Blues",
-                                title="Audio prediction (rows) vs video prediction (columns)",
-                                labels=dict(x="video says", y="audio says", color="clips"))
-                st.plotly_chart(tidy(fig, 380), width="stretch", key="both_confusion")
-            with right:
-                counts = comp["fused"].value_counts().rename_axis("emotion").reset_index(name="clips")
-                fig = px.bar(counts, x="clips", y="emotion", color="emotion", orientation="h",
-                             color_discrete_map=color_map(), title="Fused emotion distribution")
-                fig.update_layout(yaxis=dict(categoryorder="total ascending"), showlegend=False)
-                st.plotly_chart(tidy(fig, 380), width="stretch", key="both_fused")
-
-            st.dataframe(
-                comp.sort_values("fused_conf", ascending=False), hide_index=True, width="stretch", height=300,
-                column_config={
-                    "audio_conf": st.column_config.ProgressColumn("audio conf", min_value=0.0, max_value=1.0, format="%.2f"),
-                    "video_conf": st.column_config.ProgressColumn("video conf", min_value=0.0, max_value=1.0, format="%.2f"),
-                    "fused_conf": st.column_config.ProgressColumn("fused conf", min_value=0.0, max_value=1.0, format="%.2f"),
-                })
-            st.download_button("Download audio + video comparison (CSV)", comp.to_csv(index=False).encode(),
-                               file_name="audio_video_fusion.csv", mime="text/csv", key="both_download")
-            st.caption("Disagreement is informative: speech tone and facial expression often differ, "
-                       "especially in formal settings such as debates and interviews.")
-
-# ============================ LIVE AUDIO TAB =================================
-with tab_live_a:
-    st.write("Upload a short clip to classify it with the fine-tuned audio model.")
+    # ------------------------------------------------ audio file: audio only
+    st.audio(data)
     if not WEIGHTS_PATH.exists():
-        st.error(f"Model weights not found at `{WEIGHTS_PATH}`. Place the `.pt` file there to enable live prediction.")
-    else:
-        up = st.file_uploader("Audio file", type=sorted(e.lstrip(".") for e in AUDIO_EXTENSIONS), key="live_audio_up")
-        if up is not None:
-            data = up.getvalue()
-            st.audio(data)
-            try:
-                res = analyse_upload(data)
-            except Exception as e:
-                st.error(f"Could not read that file: {e}")
-            else:
-                labs = CORE_LABELS if core_only else LABELS
-                p = res.probs[: len(labs)]
-                p = p / p.sum()
-                best = int(p.argmax())
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Predicted emotion", labs[best].title())
-                m2.metric("Confidence", f"{p[best]:.0%}")
-                m3.metric("Length", f"{res.duration:.1f} s")
-                if p[best] < LOW_CONF:
-                    st.warning("Low confidence - this clip may be quite different from the training data.")
+        st.error(f"Model weights not found at `{WEIGHTS_PATH}`.")
+        return
+    try:
+        res = analyse_upload(data)
+    except Exception as e:
+        st.error(f"Could not read that file: {e}")
+        return
+    st.markdown("#### 🎙️ Audio analysis")
+    show_audio_result(res, "try_audio_only")
+    st.caption(f"Length: {res.duration:.1f} s. Upload a video instead to also analyse the speaker's face.")
 
-                dist = pd.DataFrame({"emotion": labs, "probability": p})
-                fig = px.bar(dist, x="probability", y="emotion", color="emotion", orientation="h",
-                             color_discrete_map=color_map(), title="Probability per emotion")
-                fig.update_layout(yaxis=dict(categoryorder="total ascending"), showlegend=False)
-                fig.update_xaxes(range=[0, 1])
-                st.plotly_chart(tidy(fig), width="stretch", key="live_audio_bar")
 
-                if len(res.starts) > 1:
-                    cp = res.chunk_probs[:, : len(labs)]
-                    cp = pd.DataFrame(cp / cp.sum(1, keepdims=True), columns=labs)
-                    st.plotly_chart(timeline_fig(res.starts, res.ends, cp, res.silent), width="stretch",
-                                    key="live_audio_timeline")
-                    show_changes(res.starts, cp, ~np.asarray(res.silent, bool))
-
-# ============================ LIVE VIDEO TAB =================================
-with tab_live_v:
-    st.write("Upload a short video with a visible face to classify facial emotion with the MiRA model.")
-    if not VIDEO_WEIGHTS_PATH.exists():
-        st.error(f"Video model weights not found at `{VIDEO_WEIGHTS_PATH}`. Place the `.pt` file there to "
-                 "enable live video prediction, or use the Video dashboard with precomputed CSVs.")
-    else:
-        st.caption("Tip: video scoring is slow on CPU. Keep clips short (under ~30 s), or run "
-                   "`scripts.batch_infer_video` on a GPU and view the results in the Video dashboard.")
-        upv = st.file_uploader("Video file", type=sorted(e.lstrip(".") for e in VIDEO_EXTENSIONS), key="live_video_up")
-        if upv is not None:
-            vbytes = upv.getvalue()
-            st.video(vbytes)
-            try:
-                vres = analyse_video_upload(vbytes, Path(upv.name).suffix or ".mp4")
-            except Exception as e:
-                st.error(f"Could not analyse that video: {e}")
-            else:
-                vp = np.asarray(vres.probs, dtype=float)
-                vp = vp / vp.sum()
-                best = int(vp.argmax())
-                face_share = float((~vres.no_face).mean())
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Predicted emotion", CORE_LABELS[best].title())
-                m2.metric("Confidence", f"{vp[best]:.0%}")
-                m3.metric("Length", f"{vres.duration:.1f} s")
-                m4.metric("Face coverage", f"{face_share:.0%}")
-                if face_share < 0.5:
-                    st.warning("A face was found in less than half of the windows - the result may be unreliable.")
-                elif vp[best] < LOW_CONF:
-                    st.warning("Low confidence - this clip may be quite different from the training data.")
-
-                dist = pd.DataFrame({"emotion": CORE_LABELS, "probability": vp})
-                fig = px.bar(dist, x="probability", y="emotion", color="emotion", orientation="h",
-                             color_discrete_map=color_map(), title="Probability per emotion")
-                fig.update_layout(yaxis=dict(categoryorder="total ascending"), showlegend=False)
-                fig.update_xaxes(range=[0, 1])
-                st.plotly_chart(tidy(fig), width="stretch", key="live_video_bar")
-
-                if len(vres.starts) > 1:
-                    cp = pd.DataFrame(vres.chunk_probs, columns=CORE_LABELS)
-                    cp = cp / cp.sum(1).to_numpy()[:, None]
-                    st.plotly_chart(timeline_fig(vres.starts, vres.ends, cp, vres.no_face, "no face"),
-                                    width="stretch", key="live_video_timeline")
-                    show_changes(vres.starts, cp, ~np.asarray(vres.no_face, bool))
+with tab_try:
+    render_try_it()
