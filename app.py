@@ -130,6 +130,15 @@ def get_video_predictor():
 audio_raw = add_language_fields(read_if_exists(PREDICTIONS_CSV), star_untrained=False)
 audio_chunks = read_if_exists(CHUNKS_CSV)
 
+# The dashboard is strictly the saved analysis of the audio clips in data/raw_audio/general/<language>/.
+# Anything else that might be in the CSV (e.g. rows made from video soundtracks) is never shown.
+if audio_raw is not None:
+    _is_clip = (audio_raw["path"].str.startswith("general/")
+                & audio_raw["path"].str.lower().str.endswith(tuple(AUDIO_EXTENSIONS)))
+    audio_raw = audio_raw[_is_clip].reset_index(drop=True)
+    if audio_chunks is not None:
+        audio_chunks = audio_chunks[audio_chunks["path"].isin(audio_raw["path"])]
+
 
 def sidebar_filters(df, key: str, title: str, star_help: bool = False):
     """Language / confidence filters for one modality. Returns None if there is no data."""
