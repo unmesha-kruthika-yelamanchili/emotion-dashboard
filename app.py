@@ -23,10 +23,22 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from src.change_detection import detect_changes
-from src.config import (AUDIO_EXTENSIONS, CHUNKS_CSV, CORE_LABELS, EMOTION_COLORS, LABELS,
-                        PREDICTIONS_CSV, RAW_AUDIO_DIR, TRAINED_LANGUAGES, VIDEO_EXTENSIONS,
-                        VIDEO_WEIGHTS_PATH, WEIGHTS_PATH)
+from src.config import (AUDIO_EXTENSIONS, CHUNKS_CSV, EMOTION_COLORS, LABELS, PREDICTIONS_CSV,
+                        RAW_AUDIO_DIR, TRAINED_LANGUAGES, WEIGHTS_PATH)
+
+# --- optional pieces: the app still runs if the video code / newer config are not in the repo ---
+try:
+    from src.config import CORE_LABELS
+except ImportError:
+    CORE_LABELS = [l for l in LABELS if l not in ("calm", "serious", "excited", "formal")]
+try:
+    from src.config import VIDEO_EXTENSIONS, VIDEO_WEIGHTS_PATH
+except ImportError:
+    VIDEO_EXTENSIONS, VIDEO_WEIGHTS_PATH = set(), Path("weights/_video_not_available_.pt")
+try:
+    from src.change_detection import detect_changes
+except ImportError:
+    detect_changes = None
 
 st.set_page_config(page_title="Emotion Dashboard", page_icon="🎙️", layout="wide")
 
@@ -94,6 +106,8 @@ def timeline_fig(starts, ends, probs: pd.DataFrame, flagged, flag_word="silent",
 
 def show_changes(starts, P: pd.DataFrame, valid):
     """List the emotion change points found in a clip (uses src/change_detection.py)."""
+    if detect_changes is None:
+        return
     changes = detect_changes(np.asarray(starts, float), P.to_numpy(), list(P.columns),
                              valid=np.asarray(valid, bool))
     if not changes:
@@ -130,12 +144,11 @@ def get_video_predictor():
 audio_raw = add_language_fields(read_if_exists(PREDICTIONS_CSV), star_untrained=False)
 audio_chunks = read_if_exists(CHUNKS_CSV)
 
-# The dashboard is strictly the saved analysis of the audio clips in data/raw_audio/general/<language>/.
-# Anything else that might be in the CSV (e.g. rows made from video soundtracks) is never shown.
+# The dashboard shows only the saved analysis of the AUDIO clips (python -m scripts.batch_infer).
+# Rows made from video soundtracks (.mp4 etc.) are never shown, and nothing in the app writes these files.
+_csv_rows = 0 if audio_raw is None else len(audio_raw)
 if audio_raw is not None:
-    _is_clip = (audio_raw["path"].str.startswith("general/")
-                & audio_raw["path"].str.lower().str.endswith(tuple(AUDIO_EXTENSIONS)))
-    audio_raw = audio_raw[_is_clip].reset_index(drop=True)
+    audio_raw = audio_raw[audio_raw["path"].str.lower().str.endswith(tuple(AUDIO_EXTENSIONS))].reset_index(drop=True)
     if audio_chunks is not None:
         audio_chunks = audio_chunks[audio_chunks["path"].isin(audio_raw["path"])]
 
@@ -294,11 +307,17 @@ tab_audio, tab_try = st.tabs(["Audio dashboard", "Try it: video or audio"])
 
 # ============================ AUDIO DASHBOARD ================================
 with tab_audio:
+    if _csv_rows and (audio_raw is None or audio_raw.empty):
+        _msg = (f"`predictions.csv` has {_csv_rows} rows, but none of them are audio clips (they look like "
+                "video files). Re-create the 100-clip results with `python -m scripts.batch_infer` and "
+                "upload the new `data/predictions.csv` and `data/chunk_predictions.csv`.")
+    else:
+        _msg = ("No audio predictions found. Run `python -m scripts.batch_infer` once (it scores "
+                "`data/raw_audio/general/<language>/`) and make sure `data/predictions.csv` and "
+                "`data/chunk_predictions.csv` are present, then refresh this page.")
     render_dashboard(
         "audio", audio_raw, audio_chunks, audio_filt, CORE_LABELS if core_only else LABELS,
-        "No audio predictions found. Run `python -m scripts.batch_infer` once (it scores "
-        "`data/raw_audio/general/<language>/`) and make sure `data/predictions.csv` and "
-        "`data/chunk_predictions.csv` are present, then refresh this page.",
+        _msg,
         RAW_AUDIO_DIR, "audio", "silent", "silent")
 
 # ============================ TRY IT (video or audio) =========================
